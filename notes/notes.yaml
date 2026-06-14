@@ -1,0 +1,23 @@
+# Shelf notes — one entry per task/note.
+#   human: short line a person reads (required)
+#   ai:    verbose, self-contained brief for a future bot with no prior context
+#   done:  checkbox state (default false)
+# Standard: Shelf repo /docs/notes-convention.md
+- human: Rerun Marth captures
+  done: false
+  ai: >
+    Re-record and re-extract Marth (and Roy) to fix wild cape flapping in their
+    existing captures. Investigation (2026-06-13) proved the flapping is NOT stage
+    wind — Final Destination has none — but the cape's low-damping physics joint
+    reacting to the bot's own motion (turn-arounds, walking into position). At true
+    rest the cape is calm. The settle-time fix is already in
+    scripts/frame_grabber.py Phase 1 (run_record_session): CAPE_CHARACTERS and
+    CAPE_SETTLE_FRAMES=45 make cape characters hold neutral ~45f entering neutral
+    AND again after each turn-around so the cape damps before the move triggers.
+    The fix is dormant until a fresh recording — existing output/captures/MARTH and
+    output/captures/ROY are still the old flappy frames. Next step: run
+    `venv/bin/python scripts/frame_grabber.py --characters MARTH,ROY --force`
+    (record + extract). Recommended: sanity-check one move first, e.g.
+    `--character MARTH --move fsmash --force`, and eyeball the cape before the full
+    re-capture. Aerials still throw the cape via the jump and can't be fixed this
+    way (separate camera issue).

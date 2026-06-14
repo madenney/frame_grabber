@@ -60,11 +60,22 @@ The hardest problem this pipeline solves is **frame alignment**. Single-phase li
 
 **Phase 1 — Record (`run_record_session`).** Boot Slippi netplay Dolphin via libmelee with `save_replays=True`. Navigate menus (`MenuHelper`) to get P1=human-bot vs P2=CPU on Final Destination. Run a state machine that walks a *move queue* — for each `(facing, move)` it: returns to neutral, turns around if needed, triggers the move via `trigger_move()`, and watches `p1.action`/`p1.action_frame` to record `(start_frame, end_frame, action_frames)` plus per-frame P1 positions. Outputs `.slp` + `session_metadata.json` to `output/replays/{CHARACTER}/{costume}/`.
 
-**Phase 2 — Extract (`run_extract_session`).** For each recorded move, write a Slippi Playback JSON config (`{"mode":"normal","replay":...,"startFrame":N,"endFrame":M,"isRealTimeMode":false,"commandId":<uuid>}`) with a buffer of `EXTRACT_BUFFER_BEFORE=60` / `EXTRACT_BUFFER_AFTER=30` frames around the action range, then launch Playback with `-i config.json -o prefix --output-directory=dir -b --cout`. Monitor stdout: `[CURRENT_FRAME] N` is the completion signal, *not* `[PLAYBACK_END_FRAME]` (that's emitted at startup) or `[GAME_END_FRAME]` (game-length metadata). Kill the process when `CURRENT_FRAME ≥ endFrame`. FFmpeg splits the AVI into PNGs, the buffer frames are trimmed, green-screen removal makes alpha transparent, and finally `generate_video_outputs()` produces `{move}.mp4` + `{move}.gif` + `{move}_small.gif`.
+**Phase 2 — Extract (`run_extract_session`).** For each recorded move, write a Slippi Playback JSON config (`{"mode":"normal","replay":...,"startFrame":N,"endFrame":M,"isRealTimeMode":false,"commandId":<uuid>}`) with a buffer of `EXTRACT_BUFFER_BEFORE=60` / `EXTRACT_BUFFER_AFTER=30` frames around the action range, then launch Playback with `-i config.json -o prefix --output-directory=dir -b --cout`. Monitor stdout: `[CURRENT_FRAME] N` is the completion signal, *not* `[PLAYBACK_END_FRAME]` (that's emitted at startup) or `[GAME_END_FRAME]` (game-length metadata). Kill the process when `CURRENT_FRAME ≥ endFrame`. FFmpeg splits the AVI into PNGs, the buffer frames are trimmed, green-screen removal makes alpha transparent, `crop_to_union_bbox()` tight-crops the frames (see below), and finally `generate_video_outputs()` produces `{move}.mp4` (from the raw AVI) + `{move}.gif` + `{move}_small.gif` (from the cropped PNGs).
 
 **`isRealTimeMode: false` is mandatory** in the JSON — without it, Slippi Playback crashes with SIGABRT.
 
 The CLI accepts `--record-only` / `--extract-only`. Default runs both back-to-back.
+
+## Post-processing scripts and derived output trees
+
+`output/captures/` holds the canonical full-render-resolution PNGs (the character occupies only a few percent of each frame). Several standalone scripts re-process that tree; all default to in-place edits unless given an `--out`, take a path that can be the captures root, a character dir, or a single move dir, and parallelize with `-j/--workers`.
+
+- **`crop_frames.py`** — crops every frame in a move to the **union** of all frames' alpha bboxes (one box per move so the animation stays aligned). Bbox is computed on the **alpha channel only** — despill leaves leftover RGB in transparent pixels, so a whole-image bbox would be too large. The same logic lives inline in `frame_grabber.py` as `crop_to_union_bbox()` and runs automatically during Phase 2; this script is for re-cropping an already-captured tree (e.g. `output/captures` → `--out output/captures_cropped`).
+- **`square_pad.py`** — pads cropped frames to per-move N×N squares (character centered, same offset for every frame) for a uniform aspect ratio. Non-destructive; **requires** `--out`. Expects a tight-cropped tree as input (e.g. `output/captures_cropped` → `--out output/captures_square`).
+- **`cleanup_bg.py`** — HSV-based removal of residual green/magenta fringe the original `remove_background()` missed (`--auto` detects bg per costume; `--dry-run`/`--preview` to inspect). Run this **before** cropping/squaring.
+- **`regen_gifs.py`** — rebuilds `{move}.gif` + `{move}_small.gif` from the PNGs (mirrors `generate_video_outputs()`'s ffmpeg calls; no AVI/Dolphin needed). The MP4s keep the raw background and are unaffected by PNG cleanup, so after a `cleanup_bg.py` pass **only the GIFs are stale** and must be regenerated.
+
+Typical post-capture order: `cleanup_bg.py` → `regen_gifs.py` → `crop_frames.py` (→ `captures_cropped`) → `square_pad.py` (→ `captures_square`). The derived `captures_cropped` / `captures_square` trees are not the source of truth — `output/captures/` is.
 
 ## Camera control: gecko codes + external memory writes
 

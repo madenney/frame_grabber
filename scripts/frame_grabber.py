@@ -179,11 +179,25 @@ SLIPPI_PLAYBACK_CONFIG = os.path.expanduser("~/.config/SlippiPlayback")
 FFMPEG_PATH = shutil.which("ffmpeg") or "ffmpeg"
 EXTRACT_BUFFER_BEFORE = 60  # frames before move start in AVI
 EXTRACT_BUFFER_AFTER = 30   # frames after move end in AVI
+CROP_PAD_FRAC = 0.04  # crop buffer as fraction of union-bbox max dimension
+CROP_PAD_MIN = 12     # minimum crop buffer in pixels
 
 # How long to wait after match starts for "GO!" to clear
 # Extra wait at higher quality gives Dolphin's renderer time to catch up
 GO_WAIT_FRAMES = 180  # base wait (~3 seconds)
 GO_WAIT_EXTRA_PER_QUALITY = 60  # extra frames per quality level above 1
+
+# Frames to hold at STANDING to confirm neutral between moves.
+NEUTRAL_WAIT_FRAMES = 10
+# Marth's and Roy's capes are low-damping physics joints: any motion (turn-around,
+# walk into position) keeps them swinging for dozens of frames afterward. At true
+# rest the cape is calm (only a gentle idle sway), so holding neutral longer after
+# a turn lets the cape damp to rest before the move is triggered — otherwise the
+# residual flapping bleeds into the captured frames. NOTE: Final Destination has no
+# wind; this is purely the cape simulation reacting to the character's own motion.
+# (Aerials still throw the cape via the jump and can't be fixed this way.)
+CAPE_CHARACTERS = {"MARTH", "ROY"}
+CAPE_SETTLE_FRAMES = 45
 
 # --- Move definitions ---
 # Each move maps to: action enum(s) to detect, and controller inputs to trigger it.
@@ -840,6 +854,42 @@ def remove_background(output_dir, bg_color="black"):
     return good_files
 
 
+def crop_to_union_bbox(output_dir, files, pad_frac=CROP_PAD_FRAC, pad_min=CROP_PAD_MIN):
+    """Crop every frame in output_dir to the union of all frames' alpha bboxes.
+
+    One box per move keeps the animation aligned (the character's motion within
+    the move is preserved). The bbox is computed on the alpha channel only;
+    transparent pixels can keep leftover RGB from despill. No-op if frames are
+    already tight or fully empty. Returns the (l, t, r, b) box used, or None.
+    """
+    box = None
+    W = H = None
+    for f in files:
+        with Image.open(os.path.join(output_dir, f)) as im:
+            if W is None:
+                W, H = im.size
+            bb = im.getchannel("A").getbbox()
+        if bb is None:
+            continue
+        box = list(bb) if box is None else [
+            min(box[0], bb[0]), min(box[1], bb[1]),
+            max(box[2], bb[2]), max(box[3], bb[3])]
+    if box is None:
+        return None
+
+    pad = max(pad_min, round(pad_frac * max(box[2] - box[0], box[3] - box[1])))
+    l, t = max(0, box[0] - pad), max(0, box[1] - pad)
+    r, b = min(W, box[2] + pad), min(H, box[3] + pad)
+    if (r - l) >= W * 0.99 and (b - t) >= H * 0.99:
+        return (l, t, r, b)  # already full-frame, nothing to gain
+    for f in files:
+        p = os.path.join(output_dir, f)
+        with Image.open(p) as im:
+            im.load()
+            im.crop((l, t, r, b)).save(p)
+    return (l, t, r, b)
+
+
 def generate_video_outputs(avi_path, output_dir, move_name, trim_start, action_frames):
     """Generate MP4 and GIF outputs from the raw AVI, trimmed to the move frames.
 
@@ -1195,6 +1245,15 @@ def run_record_session(character, opponent, costume_idx, costume_color, move_que
 
     move_name, move_def, target_actions, current_facing = move_queue[current_queue_idx]
 
+    # Cape characters need a longer neutral hold so their cape physics damp to rest
+    # before each move (see CAPE_SETTLE_FRAMES). settle_frames is the threshold used
+    # by the return-to-neutral state below.
+    is_cape_char = character.name in CAPE_CHARACTERS
+    settle_frames = CAPE_SETTLE_FRAMES if is_cape_char else NEUTRAL_WAIT_FRAMES
+    if is_cape_char:
+        print(f"  Cape character {character.name}: settling {settle_frames}f at "
+              f"neutral (incl. after each turn) to damp cape physics")
+
     # Per-move state
     move_triggered = False
     capturing = False
@@ -1403,7 +1462,7 @@ def run_record_session(character, opponent, costume_idx, costume_color, move_que
                 controller_cpu.release_all()
                 if action == melee.Action.STANDING:
                     neutral_wait += 1
-                    if neutral_wait >= 10:
+                    if neutral_wait >= settle_frames:
                         returning_to_neutral = False
                         print(f"  Neutral confirmed. Ready for next move.")
                         sys.stdout.flush()
@@ -1416,6 +1475,11 @@ def run_record_session(character, opponent, costume_idx, costume_color, move_que
                 if p1.facing == (current_facing == "right"):
                     if action == melee.Action.STANDING:
                         turn_done = True
+                        if is_cape_char:
+                            # The turn just whipped the cape; re-enter neutral so it
+                            # damps to rest (settle_frames) before the move triggers.
+                            returning_to_neutral = True
+                            neutral_wait = 0
                     controller.release_all()
                 else:
                     turn_stick_x = 0.35 if current_facing == "left" else 0.65
@@ -1672,13 +1736,17 @@ def _extract_one_move(args):
     # Remove background
     files = remove_background(output_dir, bg_color)
     if files:
+        # Crop frames to the character's union bounding box (per-move, so the
+        # animation stays aligned) before measuring size or building GIFs.
+        crop_to_union_bbox(output_dir, files)
+
         total_size = sum(os.path.getsize(os.path.join(output_dir, f)) for f in files)
         print(f"    [{move_name}] {len(files)} frames, {total_size // 1024}KB")
         with manifest_lock:
             update_manifest(manifest, character_name, costume_color,
                             facing, move_name, len(files))
 
-        # Generate MP4 + GIFs
+        # Generate MP4 + GIFs (MP4 from raw AVI; GIFs from the cropped PNGs)
         generate_video_outputs(avi_path, output_dir, move_name,
                                trim_start, action_frames)
 
