@@ -37,9 +37,18 @@ venv/bin/python scripts/cleanup_bg.py output/captures/FOX --auto
 venv/bin/python scripts/cleanup_bg.py output/captures/FOX/green/right/jab --bg magenta --dry-run
 ```
 
-By default the manifest is checked and already-captured moves are skipped — pass `--force` to recapture. Render quality is `--quality 1..6` (controls `EFBScale`, default 4).
+By default the manifest is checked and already-captured moves are skipped — pass `--force` to recapture. Render quality is `--quality 1..6` (controls `EFBScale`, default 4; 1=640x528, 6=3840x3168).
+
+Other flags worth knowing: `--costume N` / `--color NAME` (costume selection), `--facing left|right` (default right), `--opponent` (default MARIO), `--bg-color black|green|yellow|magenta` (overrides the per-costume auto-pick), `--gfx` (keep in-game VFX), `--stage` (**FD only** — stage removal gecko codes are Final Destination-specific).
 
 There is no automated test suite. `scripts/test_costumes.py` and `scripts/test_render.py` are interactive manual harnesses (drive Dolphin, advance with Enter); `scripts/poc_dolphin.py` is the original proof-of-concept and is not part of the live pipeline.
+
+## Where pending work is tracked
+
+Two places, both checked into the repo:
+
+- `TODO.md` — short list of known-broken special cases.
+- `notes/notes.yaml` — the live task shelf. One entry per task with `human:` (one-line summary), `ai:` (a self-contained brief written for an agent with zero prior context), and `done:`. **Read this first when picking up work** — it carries investigation results and exact next commands that aren't in the code. Update the entry (or set `done: true`) when you finish a task from it.
 
 ## Required external setup
 
@@ -64,7 +73,11 @@ The hardest problem this pipeline solves is **frame alignment**. Single-phase li
 
 **`isRealTimeMode: false` is mandatory** in the JSON — without it, Slippi Playback crashes with SIGABRT.
 
+Phase 2 runs `EXTRACT_WORKERS = 2` Dolphin Playback instances concurrently in a thread pool (`_extract_one_move` is the worker; each move gets its own `move_{i}` tmp dir so the AVIs don't collide, and manifest writes are guarded by `manifest_lock`). Console output from the workers interleaves — a confusing-looking log is usually just that. Raising the worker count trades throughput against multiple simultaneous Dolphin instances, GPU memory, and `/proc/<pid>/mem` camera writers.
+
 The CLI accepts `--record-only` / `--extract-only`. Default runs both back-to-back.
+
+**GFX variant captures.** Moves listed in `GFX_MOVES` (per character, plus `__all__`) get a *second* record+extract pass with `--gfx` semantics, landing in a `{move}_gfx` folder alongside the clean one. This is a separate session: `get_session_id(gfx_session=True)` writes `..._gfx_metadata.json`, and `find_session_metadata(gfx_session=True)` picks it back up by the `_gfx_metadata` substring in the filename.
 
 ## Post-processing scripts and derived output trees
 
@@ -101,7 +114,8 @@ Several look-up tables in `frame_grabber.py` encode character-specific quirks �
 - `SPECIAL_ACTIONS`: action-state IDs for special moves (decimal IDs from the Melee character-action spreadsheet). Many characters still need entries here.
 - `DOUBLE_JUMP_HOLD`: characters whose double jump needs a held button (Yoshi/Ness/Peach).
 - `BG_COSTUME_OVERRIDES`: green costumes use **magenta** background instead of green for chroma-key separation. The default for everything else is green.
-- `SKIP_MOVES`, `LATE_OVERRIDES`, `GFX_MOVES`: per-character move list overrides. See `TODO.md` for known special cases (`PEACH fsmash`, `CPTFALCON side_b:left`).
+- `SKIP_MOVES`, `LATE_OVERRIDES`, `GFX_MOVES`: per-character move list overrides. `SKIP_MOVES` entries can be `"move"` or facing-scoped `"move:left"`. See `TODO.md` for known special cases (`PEACH fsmash`, `CPTFALCON side_b:left`).
+- `CAPE_CHARACTERS` / `CAPE_SETTLE_FRAMES`: Marth and Roy hold neutral ~45 frames (vs. `NEUTRAL_WAIT_FRAMES = 10`) before each move and again after each turn-around. Their capes are low-damping physics joints that the bot's *own* motion whips around — it is not stage wind, and FD has none. Aerials still throw the cape via the jump and can't be fixed this way.
 
 The pipeline is **resumable**: `output/captures/manifest.json` is the source of truth for what's already captured, and `is_move_captured()` filters the queue. Use `--force` to recapture.
 
@@ -114,3 +128,10 @@ The pipeline is **resumable**: `output/captures/manifest.json` is the source of 
 The memory addresses in `frame_grabber.py` and `CAMERA_CODES_RESEARCH.md` are all NTSC v1.02 (GALE01). They will not work against a different revision. If a non-vanilla ISO is supplied, the camera C2 injection silently does nothing useful and the frames will look wrong rather than failing loudly.
 
 The Playback monitoring code distinguishes three stdout markers (`[PLAYBACK_END_FRAME]`, `[GAME_END_FRAME]`, `[CURRENT_FRAME]`) — only `[CURRENT_FRAME]` indicates actual progress. If extraction "completes" instantly with empty AVIs, suspect this distinction.
+
+Known state of the output tree (`output/` is gitignored, so this is not visible from a clean checkout):
+
+- **`MARTH` / `ROY` captures predate the cape-settle fix** and still show the flapping. The fix is dormant until those characters are re-recorded (`--force`).
+- **`{move}_gfx_gfx` folders exist and are a live double-suffix bug.** Phase 1 already writes the `_gfx` suffix into the metadata's move `name` (`run_record_session`), then Phase 2 calls `get_output_dir(..., gfx=gfx_session)` which appends it a second time. Fix one side, not both, and clean up the stale `_gfx_gfx` dirs.
+- `output/captures_cropped/` is populated; `output/captures_square/` is not (nobody has run `square_pad.py` over the full tree yet).
+- `output/frame_overrides.json` is written by a downstream consumer app, not by anything in this repo — don't treat it as pipeline state.
